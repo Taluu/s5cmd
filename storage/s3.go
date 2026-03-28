@@ -19,6 +19,10 @@ import (
 	"sync"
 	"time"
 
+	aws_v2 "github.com/aws/aws-sdk-go-v2/aws"
+	config_v2 "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	s3_v2 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/aws/client"
@@ -30,6 +34,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/s3/s3iface"
 	"github.com/aws/aws-sdk-go/service/s3/s3manager"
 	"github.com/aws/aws-sdk-go/service/s3/s3manager/s3manageriface"
+	"github.com/aws/smithy-go/logging"
 
 	"github.com/peak/s5cmd/v2/log"
 	"github.com/peak/s5cmd/v2/storage/url"
@@ -57,12 +62,44 @@ var globalSessionCache = &SessionCache{
 	sessions: map[Options]*session.Session{},
 }
 
+// Re-used AWS config dramatically improve performance.
+var globalConfigCache = &ConfigCache{
+	configs: map[Options]*aws_v2.Config{},
+}
+
+// S3API is an interfce describing all api calls made by the api client.
+// This replaces the s3iface from aws-sdk-go to be compatible with aws-sdk-go-v2.
+type S3API interface {
+	CopyObject(context.Context, *s3_v2.CopyObjectInput, ...func(*s3_v2.Options)) (*s3_v2.CopyObjectOutput, error)
+	CreateBucket(context.Context, *s3_v2.CreateBucketInput, ...func(*s3_v2.Options)) (*s3_v2.CreateBucketOutput, error)
+	DeleteBucket(context.Context, *s3_v2.DeleteBucketInput, ...func(*s3_v2.Options)) (*s3_v2.DeleteBucketOutput, error)
+	DeleteObjects(context.Context, *s3_v2.DeleteObjectsInput, ...func(*s3_v2.Options)) (*s3_v2.DeleteObjectsOutput, error)
+	DeleteObject(context.Context, *s3_v2.DeleteObjectInput, ...func(*s3_v2.Options)) (*s3_v2.DeleteObjectOutput, error)
+	GetBucketVersioning(context.Context, *s3_v2.GetBucketVersioningInput, ...func(*s3_v2.Options)) (*s3_v2.GetBucketVersioningOutput, error)
+	GetObject(context.Context, *s3_v2.GetObjectInput, ...func(*s3_v2.Options)) (*s3_v2.GetObjectOutput, error)
+	HeadBucket(context.Context, *s3_v2.HeadBucketInput, ...func(*s3_v2.Options)) (*s3_v2.HeadBucketOutput, error)
+	HeadObject(context.Context, *s3_v2.HeadObjectInput, ...func(*s3_v2.Options)) (*s3_v2.HeadObjectOutput, error)
+	ListBuckets(context.Context, *s3_v2.ListBucketsInput, ...func(*s3_v2.Options)) (*s3_v2.ListBucketsOutput, error)
+	PutBucketVersioning(context.Context, *s3_v2.PutBucketVersioningInput, ...func(*s3_v2.Options)) (*s3_v2.PutBucketVersioningOutput, error)
+	SelectObjectContent(context.Context, *s3_v2.SelectObjectContentInput, ...func(*s3_v2.Options)) (*s3_v2.SelectObjectContentOutput, error)
+}
+
+// S3TransferClient is an interface describing the download / upload methods
+// previously exposed by the s3managerinterface DownloaderAPI and UploaderAPI
+// clients.
+type S3TransferClient interface {
+	UploadObject(context.Context, *transfermanager.UploadObjectInput, ...func(*transfermanager.Options)) (*transfermanager.UploadObjectOutput, error)
+	DownloadObject(context.Context, *transfermanager.DownloadObjectInput, ...func(*transfermanager.Options)) (*transfermanager.DownloadObjectOutput, error)
+}
+
 // S3 is a storage type which interacts with S3API, DownloaderAPI and
 // UploaderAPI.
 type S3 struct {
 	api                    s3iface.S3API
+	api_v2                 S3API
 	downloader             s3manageriface.DownloaderAPI
 	uploader               s3manageriface.UploaderAPI
+	transfer               S3TransferClient
 	endpointURL            urlpkg.URL
 	dryRun                 bool
 	useListObjectsV1       bool
@@ -97,15 +134,39 @@ func newS3Storage(ctx context.Context, opts Options) (*S3, error) {
 		return nil, err
 	}
 
+	// use virtual-host-style if the endpoint is known to support it,
+	// otherwise use the path-style approach.
+	isVirtualHostStyle := isVirtualHostStyle(endpointURL)
+
+	useAccelerate := supportsTransferAcceleration(endpointURL)
+	// AWS SDK handles transfer acceleration automatically. Setting the
+	// Endpoint to a transfer acceleration endpoint would cause bucket
+	// operations fail.
+	if useAccelerate {
+		endpointURL = sentinelURL
+	}
+
 	awsSession, err := globalSessionCache.newSession(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
 
+	awsConfig, err := globalConfigCache.newConfig(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	apiV2 := s3_v2.NewFromConfig(*awsConfig, func(o *s3_v2.Options) {
+		o.UsePathStyle = !isVirtualHostStyle
+		o.UseAccelerate = useAccelerate
+	})
+
 	return &S3{
 		api:                    s3.New(awsSession),
+		api_v2:                 apiV2,
 		downloader:             s3manager.NewDownloader(awsSession),
 		uploader:               s3manager.NewUploader(awsSession),
+		transfer:               transfermanager.New(apiV2),
 		endpointURL:            endpointURL,
 		dryRun:                 opts.DryRun,
 		useListObjectsV1:       opts.UseListObjectsV1,
@@ -1220,6 +1281,13 @@ func (l sdkLogger) Log(args ...interface{}) {
 	log.Trace(msg)
 }
 
+func (l sdkLogger) Logf(classification logging.Classification, format string, v ...interface{}) {
+	msg := log.TraceMessage{
+		Message: fmt.Sprintf(format, v...),
+	}
+	log.Trace(msg)
+}
+
 // SessionCache holds session.Session according to s3Opts and it synchronizes
 // access/modification.
 type SessionCache struct {
@@ -1331,6 +1399,126 @@ func (sc *SessionCache) clear() {
 	sc.Lock()
 	defer sc.Unlock()
 	sc.sessions = map[Options]*session.Session{}
+}
+
+type ConfigCache struct {
+	sync.Mutex
+	configs map[Options]*aws_v2.Config
+}
+
+// newConfig initializes a new AWS config with region fallback and custom
+// options.
+func (cc *ConfigCache) newConfig(ctx context.Context, opts Options) (*aws_v2.Config, error) {
+	cc.Lock()
+	defer cc.Unlock()
+
+	if cfg, ok := cc.configs[opts]; ok {
+		return cfg, nil
+	}
+
+	endpointURL, err := parseEndpoint(opts.Endpoint)
+	if err != nil {
+		return nil, err
+	}
+
+	useAccelerate := supportsTransferAcceleration(endpointURL)
+	// AWS SDK handles transfer acceleration automatically. Setting the
+	// Endpoint to a transfer acceleration endpoint would cause bucket
+	// operations fail.
+	if useAccelerate {
+		endpointURL = sentinelURL
+	}
+
+	var httpClient *http.Client
+	if opts.NoVerifySSL {
+		httpClient = insecureHTTPClient
+	}
+
+	loadOpts := []func(*config_v2.LoadOptions) error{
+		config_v2.WithBaseEndpoint(endpointURL.String()),
+		//WithS3ForcePathStyle(!isVirtualHostStyle), // to pass on client init
+		//WithS3UseAccelerate(useAccelerate), // to passs on client init
+		config_v2.WithHTTPClient(httpClient),
+	}
+
+	if opts.LogLevel == log.LevelTrace {
+		loadOpts = append(
+			loadOpts,
+			config_v2.WithClientLogMode(aws_v2.LogRequest|aws_v2.LogResponse|aws_v2.LogRetries),
+			config_v2.WithLogger(sdkLogger{}),
+		)
+	}
+
+	awsCfg := aws.NewConfig()
+
+	if opts.NoSignRequest {
+		// do not sign requests when making service API calls
+		loadOpts = append(
+			[]func(*config_v2.LoadOptions) error{
+				config_v2.WithCredentialsProvider(aws_v2.AnonymousCredentials{}),
+			},
+			loadOpts...,
+		)
+	} else if opts.CredentialFile != "" || opts.Profile != "" {
+		loadOpts = append(
+			[]func(*config_v2.LoadOptions) error{
+				config_v2.WithSharedCredentialsFiles([]string{opts.CredentialFile}),
+				config_v2.WithSharedConfigProfile(opts.Profile),
+			},
+			loadOpts...,
+		)
+	}
+
+	awsCfg.Retryer = newCustomRetryer(opts.MaxRetries)
+
+	useSharedConfig := session.SharedConfigEnable
+	{
+		// Reverse of what the SDK does: if AWS_SDK_LOAD_CONFIG is 0 (or a
+		// falsy value) disable shared configs
+		loadCfg := os.Getenv("AWS_SDK_LOAD_CONFIG")
+		if loadCfg != "" {
+			if enable, _ := strconv.ParseBool(loadCfg); !enable {
+				useSharedConfig = session.SharedConfigDisable
+			}
+		}
+	}
+
+	sess, err := session.NewSessionWithOptions(
+		session.Options{
+			Config:            *awsCfg,
+			SharedConfigState: useSharedConfig,
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	// get region of the bucket and create session accordingly. if the region
+	// is not provided, it means we want region-independent session
+	// for operations such as listing buckets, making a new bucket etc.
+	// only get bucket region when it is not specified.
+	if opts.region != "" {
+		sess.Config.Region = aws.String(opts.region)
+	} else {
+		if err := setSessionRegion(ctx, sess, opts.bucket); err != nil {
+			return nil, err
+		}
+	}
+
+	cfg, err := config_v2.LoadDefaultConfig(ctx, loadOpts...)
+	if err != nil {
+		return nil, err
+	}
+
+	cc.configs[opts] = &cfg
+
+	return &cfg, nil
+}
+
+func (cc *ConfigCache) clear() {
+	cc.Lock()
+	defer cc.Unlock()
+	cc.configs = map[Options]*aws_v2.Config{}
 }
 
 func setSessionRegion(ctx context.Context, sess *session.Session, bucket string) error {
