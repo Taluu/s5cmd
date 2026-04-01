@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	aws_v2 "github.com/aws/aws-sdk-go-v2/aws"
+	credentials_v2 "github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/aws/awsutil"
@@ -208,6 +210,145 @@ aws_secret_access_key = p2_profile_access_key`
 
 			if got.AccessKeyID != tc.expAccessKeyID || got.SecretAccessKey != tc.expSecretAccessKey {
 				t.Errorf("Expected credentials does not match the credential we got!\nExpected: Access Key ID: %v, Secret Access Key: %v\nGot    : Access Key ID: %v, Secret Access Key: %v\n", tc.expAccessKeyID, tc.expSecretAccessKey, got.AccessKeyID, got.SecretAccessKey)
+			}
+		})
+	}
+}
+
+func TestNewConfigWithRegionSetViaEnv(t *testing.T) {
+	globalConfigCache.clear()
+
+	const expectedRegion = "us-west-2"
+
+	os.Setenv("AWS_REGION", expectedRegion)
+	defer os.Unsetenv("AWS_REGION")
+
+	cfg, err := globalConfigCache.newConfig(context.Background(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := cfg.Region
+	if got != expectedRegion {
+		t.Fatalf("expected %v, got %v", expectedRegion, got)
+	}
+}
+
+func TestNewConfigWithNoSignRequest(t *testing.T) {
+	globalConfigCache.clear()
+
+	cfg, err := globalConfigCache.newConfig(t.Context(), Options{
+		NoSignRequest: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ := cfg.Credentials.Retrieve(t.Context())
+	expected, _ := aws_v2.AnonymousCredentials{}.Retrieve(t.Context())
+
+	if got.AccessKeyID != expected.AccessKeyID || got.SecretAccessKey != expected.SecretAccessKey {
+		t.Fatalf("expected empty credentials, got %v / %v", got.AccessKeyID, got.SecretAccessKey)
+	}
+}
+
+func TestNewConfigWithProfileFromFile(t *testing.T) {
+	// create a temporary credentials file
+	file, err := os.CreateTemp("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(file.Name())
+
+	profiles := `[default]
+aws_access_key_id = default_profile_key_id
+aws_secret_access_key = default_profile_access_key
+
+[p1]
+aws_access_key_id = p1_profile_key_id
+aws_secret_access_key = p1_profile_access_key
+endpoint_url = http://foo
+
+[p2]
+aws_access_key_id = p2_profile_key_id
+aws_secret_access_key = p2_profile_access_key
+endpoint_url = http://bar`
+
+	_, err = file.Write([]byte(profiles))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testcases := []struct {
+		name               string
+		fileName           string
+		profileName        string
+		expAccessKeyID     string
+		expSecretAccessKey string
+		expEndpointURL     string
+		shouldError        bool
+	}{
+		{
+			name:               "use default profile",
+			fileName:           file.Name(),
+			profileName:        "",
+			expAccessKeyID:     "default_profile_key_id",
+			expSecretAccessKey: "default_profile_access_key",
+			expEndpointURL:     "",
+		},
+		{
+			name:               "use a non-default profile",
+			fileName:           file.Name(),
+			profileName:        "p1",
+			expAccessKeyID:     "p1_profile_key_id",
+			expSecretAccessKey: "p1_profile_access_key",
+			expEndpointURL:     "http://foo",
+		},
+		{
+			name:               "use a non-existent profile",
+			fileName:           file.Name(),
+			profileName:        "non-existent-profile",
+			expAccessKeyID:     "",
+			expSecretAccessKey: "",
+			expEndpointURL:     "",
+			shouldError:        true,
+		},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			globalConfigCache.clear()
+			cfg, err := globalConfigCache.newConfig(context.Background(), Options{
+				Profile:        tc.profileName,
+				CredentialFile: tc.fileName,
+			})
+			if err != nil {
+				if !tc.shouldError {
+					t.Fatal(err)
+				}
+
+				return
+			}
+
+			got, err := cfg.Credentials.Retrieve(context.Background())
+			if err != nil {
+				// if there should be such a profile but received an error fail,
+				// ignore the error otherwise.
+				if tc.expAccessKeyID != "" || tc.expSecretAccessKey != "" {
+					t.Fatal(err)
+				}
+			}
+
+			if got.AccessKeyID != tc.expAccessKeyID || got.SecretAccessKey != tc.expSecretAccessKey {
+				t.Errorf("Expected credentials does not match the credential we got!\nExpected: Access Key ID: %v, Secret Access Key: %v\nGot    : Access Key ID: %v, Secret Access Key: %v\n", tc.expAccessKeyID, tc.expSecretAccessKey, got.AccessKeyID, got.SecretAccessKey)
+			}
+
+			gotEndpoint := ""
+			if cfg.BaseEndpoint != nil {
+				gotEndpoint = *cfg.BaseEndpoint
+			}
+
+			if gotEndpoint != tc.expEndpointURL {
+				t.Errorf("Expected endpointURL does not match the endpoint we got!\nExpected: EndpointURL: %v\nGot    : EndpointURL: %v\n", tc.expEndpointURL, gotEndpoint)
 			}
 		})
 	}
@@ -1152,6 +1293,262 @@ func TestSessionAutoRegion(t *testing.T) {
 	}
 }
 
+func TestConfigCreateAndCachingWithDifferentBuckets(t *testing.T) {
+	log.Init("error", false)
+	testcases := []struct {
+		bucket         string
+		alreadyCreated bool // configs should not be created again if they already have been created before
+	}{
+		{bucket: "bucket"},
+		{bucket: "bucket", alreadyCreated: true},
+		{bucket: "test-bucket"},
+	}
+
+	cfgs := map[string]*aws_v2.Config{}
+
+	for _, tc := range testcases {
+		awsCfg, err := globalConfigCache.newConfig(context.Background(), Options{
+			bucket: tc.bucket,
+		})
+		if err != nil {
+			t.Error(err)
+		}
+
+		if tc.alreadyCreated {
+			_, ok := cfgs[tc.bucket]
+			assert.Check(t, ok, "config should not have been created again")
+		} else {
+			cfgs[tc.bucket] = awsCfg
+		}
+	}
+}
+
+func TestConfigRegionDetection(t *testing.T) {
+	bucketRegion := "sa-east-1"
+
+	testcases := []struct {
+		name           string
+		bucket         string
+		optsRegion     string
+		envRegion      string
+		expectedRegion string
+	}{
+		{
+			name:           "RegionWithSourceRegionParameter",
+			bucket:         "bucket",
+			optsRegion:     "ap-east-1",
+			envRegion:      "ca-central-1",
+			expectedRegion: "ap-east-1",
+		},
+		{
+			name:           "RegionWithEnvironmentVariable",
+			bucket:         "bucket",
+			optsRegion:     "",
+			envRegion:      "ca-central-1",
+			expectedRegion: "ca-central-1",
+		},
+		{
+			name:           "NoDefaultRegion",
+			bucket:         "",
+			optsRegion:     "",
+			envRegion:      "",
+			expectedRegion: "",
+		},
+	}
+
+	// ignore local profile loading
+	os.Setenv("AWS_SDK_LOAD_CONFIG", "0")
+
+	// mock auto bucket detection
+	server := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Log("mock server called")
+			w.Header().Set("X-Amz-Bucket-Region", bucketRegion)
+			w.WriteHeader(http.StatusOK)
+		}))
+	}()
+	defer server.Close()
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := Options{
+				Endpoint: server.URL,
+
+				// since profile loading disabled above, we need to provide
+				// credentials to the session. NoSignRequest could be used
+				// for anonymous credentials.
+				NoSignRequest: true,
+			}
+
+			if tc.optsRegion != "" {
+				opts.region = tc.optsRegion
+			}
+
+			if tc.envRegion != "" {
+				os.Setenv("AWS_REGION", tc.envRegion)
+				defer os.Unsetenv("AWS_REGION")
+			}
+
+			if tc.bucket != "" {
+				opts.bucket = tc.bucket
+			}
+
+			globalConfigCache.clear()
+
+			cfg, err := globalConfigCache.newConfig(t.Context(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got := cfg.Region
+			if got != tc.expectedRegion {
+				t.Fatalf("expected %v, got %v", tc.expectedRegion, got)
+			}
+		})
+	}
+}
+
+func TestConfigDetectBucketRegion(t *testing.T) {
+	const bucketRegion = "sa-east-1"
+
+	// ignore local profile loading
+	os.Setenv("AWS_SDK_LOAD_CONFIG", "0")
+
+	// mock auto bucket detection
+	server := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Log("mock called")
+			w.Header().Set("X-Amz-Bucket-Region", bucketRegion)
+			w.WriteHeader(http.StatusOK)
+		}))
+	}()
+	defer server.Close()
+
+	cfg := &aws_v2.Config{
+		BaseEndpoint: &server.URL,
+		HTTPClient:   server.Client(),
+		Credentials: aws_v2.NewCredentialsCache(
+			credentials_v2.NewStaticCredentialsProvider("fake-key", "fake-secret", ""),
+		),
+	}
+
+	err := setConfigRegion(t.Context(), cfg, "bucket")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := cfg.Region
+	if got != bucketRegion {
+		t.Fatalf("expected %v, got %v", bucketRegion, got)
+	}
+}
+
+func TestConfigAutoRegionValidateCredentials(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// the Authorization header should have been filled with credentials
+		if r.Header.Get("Authorization") == "" {
+			t.Error("session credentials are expected to be used during HeadBucket request")
+		}
+		w.Header().Set("X-Amz-Bucket-Region", "")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	cfg := aws_v2.Config{
+		Region: "us-east-1",
+		Credentials: aws_v2.NewCredentialsCache(
+			credentials_v2.NewStaticCredentialsProvider("KEY", "SECRET", "SESSION"),
+		),
+		BaseEndpoint: aws.String(server.URL),
+		HTTPClient:   server.Client(),
+	}
+
+	_ = setConfigRegion(context.Background(), &cfg, "bucket")
+}
+
+func TestConfigAutoRegion(t *testing.T) {
+	log.Init("error", false)
+
+	unitConfig := func(url string, c *http.Client) aws_v2.Config {
+		return aws_v2.Config{
+			Credentials: aws_v2.NewCredentialsCache(
+				credentials_v2.NewStaticCredentialsProvider("AKID", "SECRET", "SESSION"),
+			),
+			Retryer:      func() aws_v2.Retryer { return aws_v2.NopRetryer{} },
+			HTTPClient:   c,
+			BaseEndpoint: &url,
+		}
+	}
+
+	testcases := []struct {
+		name              string
+		bucket            string
+		region            string
+		status            int
+		expectedRegion    string
+		expectedErrorCode string
+	}{
+		{
+			name:           "NoLocationConstraint",
+			bucket:         "bucket",
+			region:         "",
+			status:         http.StatusOK,
+			expectedRegion: "us-east-1",
+		},
+		{
+			name:           "LocationConstraintDefaultRegion",
+			bucket:         "bucket",
+			region:         "us-east-1",
+			status:         http.StatusOK,
+			expectedRegion: "us-east-1",
+		},
+		{
+			name:           "LocationConstraintAnotherRegion",
+			bucket:         "bucket",
+			region:         "us-west-2",
+			status:         http.StatusOK,
+			expectedRegion: "us-west-2",
+		},
+		{
+			name:              "BucketNotFoundErrorMustFail",
+			bucket:            "bucket",
+			status:            http.StatusNotFound,
+			expectedRegion:    "us-east-1",
+			expectedErrorCode: "NotFound",
+		},
+		{
+			name:           "AccessDeniedErrorMustNotFail",
+			bucket:         "bucket",
+			status:         http.StatusForbidden,
+			expectedRegion: "us-east-1",
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.region != "" {
+					w.Header().Set("X-Amz-Bucket-Region", tc.region)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer server.Close()
+
+			awsCfg := unitConfig(server.URL, server.Client())
+
+			err := setConfigRegion(context.Background(), &awsCfg, tc.bucket)
+			if tc.expectedErrorCode != "" && !errHasCode(err, tc.expectedErrorCode) {
+				t.Errorf("expected error code: %v, got error: %v", tc.expectedErrorCode, err)
+				return
+			}
+
+			if expected, got := tc.expectedRegion, awsCfg.Region; expected != got {
+				t.Errorf("expected: %v, got: %v", expected, got)
+			}
+		})
+	}
+}
+
 func TestS3ListObjectsAPIVersions(t *testing.T) {
 	url, err := url.New("s3://bucket/key")
 	if err != nil {
@@ -1242,6 +1639,52 @@ func TestAWSLogLevel(t *testing.T) {
 			}
 
 			cfgLogLevel := *sess.Config.LogLevel
+			if diff := cmp.Diff(cfgLogLevel, tc.expected); diff != "" {
+				t.Errorf("%s: (-want +got):\n%v", tc.name, diff)
+			}
+		})
+	}
+}
+
+func TestAWSV2LogLevel(t *testing.T) {
+	testcases := []struct {
+		name     string
+		level    string
+		expected aws_v2.ClientLogMode
+	}{
+		{
+			name:     "Trace: log level must be aws.LogRequest | aws.LogResponse | aws.LogRetries",
+			level:    "trace",
+			expected: aws_v2.LogRequest | aws_v2.LogResponse | aws_v2.LogRetries,
+		},
+		{
+			name:     "Debug: log level must be aws.ClientLogMode(0)",
+			level:    "debug",
+			expected: aws_v2.ClientLogMode(0),
+		},
+		{
+			name:     "Info: log level must be aws.ClientLogMode(0)",
+			level:    "info",
+			expected: aws_v2.ClientLogMode(0),
+		},
+		{
+			name:     "Error: log level must be aws.ClientLogMode(0)",
+			level:    "error",
+			expected: aws_v2.ClientLogMode(0),
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			globalConfigCache.clear()
+			cfg, err := globalConfigCache.newConfig(context.Background(), Options{
+				LogLevel: log.LevelFromString(tc.level),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			cfgLogLevel := cfg.ClientLogMode
 			if diff := cmp.Diff(cfgLogLevel, tc.expected); diff != "" {
 				t.Errorf("%s: (-want +got):\n%v", tc.name, diff)
 			}

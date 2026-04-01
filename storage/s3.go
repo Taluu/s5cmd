@@ -20,7 +20,9 @@ import (
 	"time"
 
 	aws_v2 "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	config_v2 "github.com/aws/aws-sdk-go-v2/config"
+	manager_v2 "github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	s3_v2 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go/aws"
@@ -1401,126 +1403,6 @@ func (sc *SessionCache) clear() {
 	sc.sessions = map[Options]*session.Session{}
 }
 
-type ConfigCache struct {
-	sync.Mutex
-	configs map[Options]*aws_v2.Config
-}
-
-// newConfig initializes a new AWS config with region fallback and custom
-// options.
-func (cc *ConfigCache) newConfig(ctx context.Context, opts Options) (*aws_v2.Config, error) {
-	cc.Lock()
-	defer cc.Unlock()
-
-	if cfg, ok := cc.configs[opts]; ok {
-		return cfg, nil
-	}
-
-	endpointURL, err := parseEndpoint(opts.Endpoint)
-	if err != nil {
-		return nil, err
-	}
-
-	useAccelerate := supportsTransferAcceleration(endpointURL)
-	// AWS SDK handles transfer acceleration automatically. Setting the
-	// Endpoint to a transfer acceleration endpoint would cause bucket
-	// operations fail.
-	if useAccelerate {
-		endpointURL = sentinelURL
-	}
-
-	var httpClient *http.Client
-	if opts.NoVerifySSL {
-		httpClient = insecureHTTPClient
-	}
-
-	loadOpts := []func(*config_v2.LoadOptions) error{
-		config_v2.WithBaseEndpoint(endpointURL.String()),
-		//WithS3ForcePathStyle(!isVirtualHostStyle), // to pass on client init
-		//WithS3UseAccelerate(useAccelerate), // to passs on client init
-		config_v2.WithHTTPClient(httpClient),
-	}
-
-	if opts.LogLevel == log.LevelTrace {
-		loadOpts = append(
-			loadOpts,
-			config_v2.WithClientLogMode(aws_v2.LogRequest|aws_v2.LogResponse|aws_v2.LogRetries),
-			config_v2.WithLogger(sdkLogger{}),
-		)
-	}
-
-	awsCfg := aws.NewConfig()
-
-	if opts.NoSignRequest {
-		// do not sign requests when making service API calls
-		loadOpts = append(
-			[]func(*config_v2.LoadOptions) error{
-				config_v2.WithCredentialsProvider(aws_v2.AnonymousCredentials{}),
-			},
-			loadOpts...,
-		)
-	} else if opts.CredentialFile != "" || opts.Profile != "" {
-		loadOpts = append(
-			[]func(*config_v2.LoadOptions) error{
-				config_v2.WithSharedCredentialsFiles([]string{opts.CredentialFile}),
-				config_v2.WithSharedConfigProfile(opts.Profile),
-			},
-			loadOpts...,
-		)
-	}
-
-	awsCfg.Retryer = newCustomRetryer(opts.MaxRetries)
-
-	useSharedConfig := session.SharedConfigEnable
-	{
-		// Reverse of what the SDK does: if AWS_SDK_LOAD_CONFIG is 0 (or a
-		// falsy value) disable shared configs
-		loadCfg := os.Getenv("AWS_SDK_LOAD_CONFIG")
-		if loadCfg != "" {
-			if enable, _ := strconv.ParseBool(loadCfg); !enable {
-				useSharedConfig = session.SharedConfigDisable
-			}
-		}
-	}
-
-	sess, err := session.NewSessionWithOptions(
-		session.Options{
-			Config:            *awsCfg,
-			SharedConfigState: useSharedConfig,
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	// get region of the bucket and create session accordingly. if the region
-	// is not provided, it means we want region-independent session
-	// for operations such as listing buckets, making a new bucket etc.
-	// only get bucket region when it is not specified.
-	if opts.region != "" {
-		sess.Config.Region = aws.String(opts.region)
-	} else {
-		if err := setSessionRegion(ctx, sess, opts.bucket); err != nil {
-			return nil, err
-		}
-	}
-
-	cfg, err := config_v2.LoadDefaultConfig(ctx, loadOpts...)
-	if err != nil {
-		return nil, err
-	}
-
-	cc.configs[opts] = &cfg
-
-	return &cfg, nil
-}
-
-func (cc *ConfigCache) clear() {
-	cc.Lock()
-	defer cc.Unlock()
-	cc.configs = map[Options]*aws_v2.Config{}
-}
-
 func setSessionRegion(ctx context.Context, sess *session.Session, bucket string) error {
 	region := aws.StringValue(sess.Config.Region)
 
@@ -1559,6 +1441,144 @@ func setSessionRegion(ctx context.Context, sess *session.Session, bucket string)
 	return nil
 }
 
+type ConfigCache struct {
+	sync.Mutex
+	configs map[Options]*aws_v2.Config
+}
+
+// newConfig initializes a new AWS config with region fallback and custom
+// options.
+func (cc *ConfigCache) newConfig(ctx context.Context, opts Options) (*aws_v2.Config, error) {
+	cc.Lock()
+	defer cc.Unlock()
+
+	if cfg, ok := cc.configs[opts]; ok {
+		return cfg, nil
+	}
+
+	endpointURL, err := parseEndpoint(opts.Endpoint)
+	if err != nil {
+		return nil, err
+	}
+
+	useAccelerate := supportsTransferAcceleration(endpointURL)
+	// AWS SDK handles transfer acceleration automatically. Setting the
+	// Endpoint to a transfer acceleration endpoint would cause bucket
+	// operations fail.
+	if useAccelerate {
+		endpointURL = sentinelURL
+	}
+
+	var httpClient *http.Client
+	if opts.NoVerifySSL {
+		httpClient = insecureHTTPClient
+	}
+
+	loadOpts := []func(*config_v2.LoadOptions) error{
+		config_v2.WithBaseEndpoint(endpointURL.String()),
+		//WithS3ForcePathStyle(!isVirtualHostStyle), // to pass on client init
+		//WithS3UseAccelerate(useAccelerate), // to passs on client init
+		config_v2.WithHTTPClient(httpClient),
+		config_v2.WithRetryMaxAttempts(opts.MaxRetries),
+		config_v2.WithRetryer(newCustomRetryerV2),
+	}
+
+	if opts.LogLevel == log.LevelTrace {
+		loadOpts = append(loadOpts,
+			config_v2.WithClientLogMode(aws_v2.LogRequest|aws_v2.LogResponse|aws_v2.LogRetries),
+			config_v2.WithLogger(sdkLogger{}),
+		)
+	}
+
+	if opts.NoSignRequest {
+		// do not sign requests when making service API calls
+		loadOpts = append(
+			[]func(*config_v2.LoadOptions) error{
+				config_v2.WithCredentialsProvider(aws_v2.AnonymousCredentials{}),
+			},
+			loadOpts...,
+		)
+	} else if opts.CredentialFile != "" || opts.Profile != "" {
+		loadOpts = append(
+			[]func(*config_v2.LoadOptions) error{
+				config_v2.WithSharedCredentialsFiles([]string{opts.CredentialFile}),
+				config_v2.WithSharedConfigProfile(opts.Profile),
+			},
+			loadOpts...,
+		)
+	}
+
+	// Reverse of what the SDK does: if AWS_SDK_LOAD_CONFIG is 0 (or a
+	// falsy value) disable shared configs
+	if loadCfg := os.Getenv("AWS_SDK_LOAD_CONFIG"); loadCfg != "" {
+		if enable, _ := strconv.ParseBool(loadCfg); !enable {
+			loadOpts = append(loadOpts,
+				config_v2.WithSharedCredentialsFiles([]string{}),
+				config_v2.WithSharedConfigFiles([]string{}),
+			)
+		}
+	}
+
+	// get region of the bucket and create session accordingly. if the region
+	// is not provided, it means we want region-independent session
+	// for operations such as listing buckets, making a new bucket etc.
+	// only get bucket region when it is not specified.
+	if opts.region != "" {
+		loadOpts = append(loadOpts,
+			config_v2.WithRegion(opts.region),
+		)
+	}
+
+	cfg, err := config_v2.LoadDefaultConfig(ctx, loadOpts...)
+	if err != nil {
+		return nil, err
+	}
+
+	// if the region is not provided, try to autodetect from the bucket region if
+	// it is given.
+	if err := setConfigRegion(ctx, &cfg, opts.bucket); err != nil {
+		return nil, err
+	}
+
+	cc.configs[opts] = &cfg
+
+	return &cfg, nil
+}
+
+func (cc *ConfigCache) clear() {
+	cc.Lock()
+	defer cc.Unlock()
+	cc.configs = map[Options]*aws_v2.Config{}
+}
+
+func setConfigRegion(ctx context.Context, cfg *aws_v2.Config, bucket string) error {
+	if cfg.Region != "" || bucket == "" {
+		return nil
+	}
+
+	// try to autodetect
+	client := s3_v2.NewFromConfig(*cfg)
+	region, err := manager_v2.GetBucketRegion(ctx, client, bucket, func(o *s3_v2.Options) {
+		o.BaseEndpoint = cfg.BaseEndpoint
+		o.UsePathStyle = cfg.BaseEndpoint != nil
+	})
+	if err == nil {
+		cfg.Region = region
+		return nil
+	}
+
+	var notFound manager_v2.BucketNotFound
+	if errors.As(err, &notFound) {
+		return err
+	}
+
+	// do not block, delegate to execution
+	err = fmt.Errorf("session: fetching region failed: %v", err)
+	log.Error(log.ErrorMessage{Err: err.Error()})
+
+	return nil
+}
+
 // customRetryer wraps the SDK's built in DefaultRetryer adding additional
 // error codes. Such as, retry for S3 InternalError code.
 type customRetryer struct {
@@ -1593,6 +1613,31 @@ func (c *customRetryer) ShouldRetry(req *request.Request) bool {
 	}
 
 	return shouldRetry
+}
+
+// newCustomRetryerV2 wraps the SDK's built in DefaultRetryer adding additional
+// error codes. Such as, retry for S3 InternalError code.
+func newCustomRetryerV2() aws_v2.Retryer {
+	return retry.NewStandard(func(o *retry.StandardOptions) {
+		o.Retryables = append(o.Retryables,
+			retry.RetryableErrorCode{
+				Codes: map[string]struct{}{
+					"ExpiredToken":          {},
+					"ExpiredTokenException": {},
+					"InvalidToken":          {},
+				},
+			},
+			retry.IsErrorRetryableFunc(func(err error) aws_v2.Ternary {
+				if errHasCode(err, "ExpiredToken") ||
+					errHasCode(err, "ExpiredTokenException") ||
+					errHasCode(err, "InvalidToken") {
+					return aws_v2.FalseTernary
+				}
+
+				return aws_v2.UnknownTernary
+			}),
+		)
+	})
 }
 
 var insecureHTTPClient = &http.Client{
